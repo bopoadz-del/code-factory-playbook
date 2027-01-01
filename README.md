@@ -1,13 +1,26 @@
 # The Code Factory Playbook
 
-> **Stop building chat wrappers. Build a factory floor.**
-> How to run up to 12 parallel AI coding lanes with no polling loops, no shared-state
-> collisions, no self-grading and no PR pile-ups.
+A written guide to running several AI coding agents ("lanes") in parallel: one orchestrator
+session, headless worker lanes started by an operating system timer, and plain files as the
+message bus. It aims to avoid collisions on shared files, agents grading their own work, and
+piles of open pull requests.
 
 ![Fleet architecture](fleet_diagram.png)
 
-This is the setup as it actually runs, not a thought experiment: one orchestrator session,
-headless worker lanes on an OS timer, and plain files as the message bus.
+## Status
+
+**Complete as a written guide. There is no runnable code here.** Checked on 1 January 2027 at
+commit `0570643`.
+
+- The repo holds two files: this README and `fleet_diagram.png`. It has no tests, CI, releases or
+  deployment. Last commit: 29 November 2026 (UTC).
+- The guide describes the author's own setup. The cost figures and incidents are the author's own
+  record. Nothing in this repo lets you check them.
+- The scripts below are examples to adapt. They were not run in this check, and the PowerShell
+  wrapper has [known gaps](#known-gaps-in-this-script).
+- `lane-tick.sh`, `watchdog.sh`, the lane prompt files and the grader are described here but not
+  included.
+- The guide was written with up to 12 lanes in mind. The only per-lane cost figure in it is for 5.
 
 ---
 
@@ -85,7 +98,7 @@ schedule its own wake-ups (in-session cron, or "wake me when this deploy should 
 
 ### 4. Report at :14, order at :15, execute at :16
 
-One cycle is three steps, two minutes apart:
+One cycle is three steps, spread over two minutes:
 
 | Minute | Who | What |
 | --- | --- | --- |
@@ -159,7 +172,8 @@ A small scheduled script (every 5–15 min) checks each lane's newest report:
 - report older than its grace (35 min for 30-min lanes, 65 for hourly) **and** the lane's task is
   not running → start the task once and leave a `NUDGE_<LANE>_<HHMM>Z.md`.
 - A lane still running is never killed. The only stop is the wrapper refusing to stack a
-  second run of the same lane on top of the first.
+  second run of the same lane on top of the first. The sample wrapper below does not do this yet;
+  see its known gaps.
 
 ### 9. The product owner loop
 
@@ -177,15 +191,17 @@ You are the architect.
 
 ---
 
-## Honest cost
+## Cost
 
-Measured from the session history (token counts priced at published API rates):
+The author's own figures from their session history, with token counts priced at published API
+rates at the time. The logs are not in this repo, and the figures were not checked again for this
+README:
 
 | What | Measured | Cost |
 | --- | --- | --- |
 | 5 DeepSeek headless lanes | one day, 10 PRs merged | ~$45/day, ~$4.50 per merged PR |
 | Claude orchestrator sessions, November | 27M output, 123M cache-write, 7.7B cache-read tokens | ~$4.6–5.3k API-equivalent (~$160–185/day) |
-| What was actually paid for Claude | flat $200/mo Ultra plan | still hits the weekly ceiling |
+| What was actually paid for Claude | flat $200/mo subscription | still hit the weekly ceiling |
 | Claude headless lanes | not recorded (`--no-session-persistence`) | not measured |
 
 **Where the money goes:** not writing code. Cache reads were the biggest line, because a long
@@ -194,15 +210,16 @@ $1.3k of a $1.6k month.
 
 **The fix:** rotate the orchestrator session. Watch the context meter: as it nears 100%, before
 the first compaction, have the orchestrator write its state (open PRs, each lane's position,
-pending decisions) to the ops folder, then start a fresh session that reads that file first. Lanes are already cheap on
-this axis: every run is a fresh session with a short prompt.
+pending decisions) to the ops folder, then start a fresh session that reads that file first.
+Lanes are already cheap on this axis: every run is a fresh session with a short prompt.
 
 ---
 
 ## The wrapper (one per run)
 
-Windows / PowerShell, run by Task Scheduler as
-`powershell -NoProfile -File lane-tick.ps1 -Lane API`:
+An example for Windows / PowerShell, run by Task Scheduler as
+`powershell -NoProfile -File lane-tick.ps1 -Lane API`. Read the
+[known gaps](#known-gaps-in-this-script) before you use it:
 
 ```powershell
 param([Parameter(Mandatory)][string]$Lane)
@@ -211,7 +228,7 @@ $ops  = "D:\fleet\ops"
 $cfg  = (Get-Content -Raw "$base\lanes.json" | ConvertFrom-Json)
 $cfgLane = $cfg.$Lane        # NOT $lane: PowerShell names are case-insensitive and it would overwrite $Lane
 
-# 1. never stack two runs of one lane
+# 1. meant to stop two runs of one lane stacking up (does not work as written: see known gaps)
 Get-CimInstance Win32_Process |
   Where-Object { $_.CommandLine -match "FLEET TICK $Lane lane" } |
   ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
@@ -246,7 +263,20 @@ $prompt | claude -p --model $cfgLane.model --no-session-persistence 2>&1 |
 "=== exit $LASTEXITCODE $utc" | Add-Content "$base\logs\$Lane.log"
 ```
 
-Linux / cron equivalent:
+### Known gaps in this script
+
+- **Step 1 does not prevent stacked runs.** It looks for the prompt text in the command line of
+  running processes, but step 3 sends the prompt on stdin, so there is nothing to find. If it did
+  find a run, it would stop it, which goes against rule 8. Replace it with a lock file or a named
+  mutex, and exit when another run holds it.
+- **The orders file must contain at least one `## Advisor update` heading.** Without one, the
+  script fails at the `Substring` call.
+- **It expects files that you create:** `lanes.json` (below), one `<LANE>-execute.txt` role prompt
+  per lane and a `logs` folder, all next to the script, plus the ops folder at the path in `$ops`.
+
+### Linux
+
+A cron schedule with the same timing. You have to write `lane-tick.sh` and `watchdog.sh` yourself:
 
 ```cron
 # API lane every 15 min, orchestrator checks a minute earlier
@@ -256,7 +286,7 @@ Linux / cron equivalent:
 */5        * * * *  /opt/fleet/watchdog.sh
 ```
 
-`lanes.json`:
+### `lanes.json`
 
 ```json
 {
@@ -290,8 +320,14 @@ Linux / cron equivalent:
 | Order delivery | Wrapper pastes the newest order into the prompt, verbatim |
 | Concurrency | One writer per file; no shared state, no locks |
 | Continuity | Last 3 reports in every prompt (or resume one session id) |
-| Stalled lane | Watchdog restarts once after grace; never kills a live run |
+| Stalled lane | Watchdog starts it once after grace; never kills a live run |
 | Missing client field / server config / dependency | `422` / `500` / `503` |
 | Self-grading | Forbidden: blind set outside worker checkouts, separate grader model |
 | Failed build | Patch the existing branch; no new PR; no self-merge |
 | Hardware | 8+ vCPU / 32 GB for the swarm; the laptop only watches |
+
+---
+
+## Licence
+
+There is no licence file in this repo.
